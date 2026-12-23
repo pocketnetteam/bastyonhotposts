@@ -96,7 +96,17 @@ export function fixImageUrl(url) {
   }
 }
 
-// Аналог checkIfAllowedImage: только известные хосты или путь превью PeerTube.
+export function isPublicHostname(host) {
+  if (!host || typeof host !== 'string') return false;
+  const h = host.trim().toLowerCase().replace(/\.$/, '');
+  if (!h || h.includes('@') || h.includes(':') || h.startsWith('[')) return false;
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return false;
+  // Block raw IPv4 literals (private, loopback, link-local, metadata, etc.)
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return false;
+  return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(h);
+}
+
+// Аналог checkIfAllowedImage: только известные хосты или путь превью PeerTube на публичном домене.
 export function isAllowedImage(url) {
   let parsed;
   try {
@@ -105,7 +115,9 @@ export function isAllowedImage(url) {
     return false;
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.username || parsed.password) return false;
   const h = parsed.hostname;
+  if (!isPublicHostname(h)) return false;
   if (/(^|\.)(imgur\.com|bastyon\.com|pocketnet\.app)$/.test(h)) return true;
   return /images\/[0-9a-f]{32}\/[0-9a-f]{32}-original\.jpg$/i.test(parsed.pathname);
 }
@@ -114,7 +126,9 @@ export function isAllowedImage(url) {
 export function parsePeertube(u) {
   const m = /^peertube:\/\/([^/\s]+)\/([^/\s?#]+)(\/audio)?\/?$/i.exec(u || '');
   if (!m) return null;
-  return { host: fixHost(m[1]), uuid: m[2], audio: Boolean(m[3]) };
+  const host = fixHost(m[1]);
+  if (!isPublicHostname(host)) return null;
+  return { host, uuid: m[2], audio: Boolean(m[3]) };
 }
 
 export function cleanTag(tag) {
