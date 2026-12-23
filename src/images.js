@@ -3,9 +3,12 @@
 // Ошибка скачивания не роняет сборку: вместо картинки ставится заглушка.
 
 import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
 import { mkdir, readFile, writeFile, copyFile, stat, utimes, readdir, unlink } from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import sharp from 'sharp';
+import { isPublicHostname } from './normalize.js';
 
 export const PLACEHOLDER = 'img/placeholder.webp';
 export const AVATAR_PLACEHOLDER = 'img/avatar.webp';
@@ -34,12 +37,75 @@ export function limiter(n) {
     });
 }
 
+function isPrivateIp(ip) {
+  if (net.isIPv4(ip)) {
+    const p = ip.split('.').map(Number);
+    return (
+      p[0] === 0 ||
+      p[0] === 10 ||
+      p[0] === 127 ||
+      (p[0] === 100 && p[1] >= 64 && p[1] <= 127) ||
+      (p[0] === 169 && p[1] === 254) ||
+      (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+      (p[0] === 192 && p[1] === 168) ||
+      p[0] >= 224
+    );
+  }
+  if (net.isIPv6(ip)) {
+    const low = ip.toLowerCase();
+    return (
+      low === '::' ||
+      low === '::1' ||
+      low.startsWith('fc') ||
+      low.startsWith('fd') ||
+      low.startsWith('fe8') ||
+      low.startsWith('fe9') ||
+      low.startsWith('fea') ||
+      low.startsWith('feb') ||
+      low.startsWith('::ffff:127.') ||
+      low.startsWith('::ffff:10.') ||
+      low.startsWith('::ffff:192.168.') ||
+      low.startsWith('::ffff:169.254.')
+    );
+  }
+  return true;
+}
+
+async function assertSafePublicUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`disallowed protocol: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password || !isPublicHostname(parsed.hostname)) {
+    throw new Error(`disallowed host: ${parsed.hostname}`);
+  }
+  const addrs = await lookup(parsed.hostname, { all: true });
+  if (!addrs.length || addrs.some((a) => isPrivateIp(a.address))) {
+    throw new Error(`private IP rejected for host: ${parsed.hostname}`);
+  }
+  return parsed.toString();
+}
+
 async function download(url, { fetchImpl, timeoutMs }) {
-  const res = await fetchImpl(url, {
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'User-Agent': USER_AGENT },
-    redirect: 'follow',
-  });
+  let current = url;
+  let res;
+  for (let hop = 0; hop <= 3; hop++) {
+    if (fetchImpl === fetch) {
+      current = await assertSafePublicUrl(current);
+    }
+    res = await fetchImpl(current, {
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { 'User-Agent': USER_AGENT },
+      redirect: 'manual',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc || hop === 3) throw new Error(`redirect blocked (${res.status})`);
+      current = new URL(loc, current).toString();
+      continue;
+    }
+    break;
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const len = Number(res.headers.get('content-length') || 0);
   if (len > MAX_BYTES) throw new Error(`too large: ${len}`);
